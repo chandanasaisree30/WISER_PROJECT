@@ -1,0 +1,5 @@
+rna_length,candidate_pairs,variables,logical_qubits,reduction_time_s,qubo_build_time_s,qaoa_runtime_s
+20,40,9,9,0.0065,0.0003,
+40,170,17,17,0.2684,0.0003,
+60,383,20,20,1.5173,0.0005,
+80,690,20,20,5.7093,0.001,

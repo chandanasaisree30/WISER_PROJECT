@@ -1,0 +1,8 @@
+metric,simulator,ibm_fez
+objective,-61.2,-61.2
+selected_pairs,3,3
+gc_pairs,2,2
+au_pairs,1,1
+gu_pairs,0,0
+runtime_s,9.862240399932489,12.400389199960046
+dot_bracket,..(......(..(..................).......).)..,..(......(..(..................).......).)..
