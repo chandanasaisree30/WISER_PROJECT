@@ -22,6 +22,7 @@ Best Bitstring
 Decoded RNA Structure
 """
 
+import os
 import time
 import threading
 from dataclasses import dataclass
@@ -73,6 +74,14 @@ from qiskit.primitives import StatevectorSampler
 from qiskit_aer import AerSimulator
 from config import QAOA_CONFIG
 
+# --------------------------------------------
+# Transpiling-sampler wrapper support (see
+# TranspilingSamplerV2 / get_sampler() below)
+# --------------------------------------------
+
+from qiskit.primitives.containers import SamplerPub
+from qiskit.transpiler.preset_passmanagers import generate_preset_pass_manager
+
 # ==========================================================
 # Solve Timeout Guard
 # ==========================================================
@@ -99,7 +108,10 @@ from config import QAOA_CONFIG
 # the process exits -- but your script itself is no longer blocked
 # and can report the failure and move on.
 
-QAOA_SOLVE_TIMEOUT_SECONDS = 180  # 3 minutes per run_qaoa() call
+QAOA_SOLVE_TIMEOUT_SECONDS = int(
+    os.environ.get("QAOA_SOLVE_TIMEOUT_SECONDS", 300)
+)  # 5 minutes per run_qaoa() call by default -- override without editing
+# this file via, e.g. (PowerShell): $env:QAOA_SOLVE_TIMEOUT_SECONDS=600
 
 
 def _solve_with_timeout(solver, quadratic_program, timeout=QAOA_SOLVE_TIMEOUT_SECONDS):
@@ -153,16 +165,113 @@ def _solve_with_timeout(solver, quadratic_program, timeout=QAOA_SOLVE_TIMEOUT_SE
 # ==========================================================
 # Backend Factory
 # ==========================================================
+#
+# Both `qiskit.primitives.BackendSamplerV2` and qiskit_aer's own
+# `SamplerV2` assume the circuits handed to them are already
+# "ISA circuits" -- built only from the backend's native basis
+# gates. Neither transpiles for you. qiskit_algorithms' QAOA,
+# however, hands the sampler its ansatz as one boxed `QAOAAnsatz`
+# instruction (literally named "QAOA"), untranspiled. Aer then
+# rejects it: `AerError: unknown instruction: QAOA`.
+#
+# This was reproduced directly (a minimal 6-variable QAOA solve
+# through BackendSamplerV2(AerSimulator()) raises the exact same
+# error) and fixed by transpiling each pub's circuit to the
+# backend's basis gates before it reaches Aer. That fix was then
+# verified for speed at problem sizes matching this project's
+# ~17-variable case: a single circuit evaluation that never
+# finished within 120s on the untranspiled pure-Python
+# `StatevectorSampler` completed in 0.09s once transpiled and run
+# on Aer.
+
+
+class TranspilingSamplerV2:
+    """
+    Minimal V2-Sampler-compatible wrapper around a Qiskit backend
+    (here, AerSimulator) that transpiles every pub's circuit to the
+    backend's ISA before delegating to `BackendSamplerV2`.
+
+    The QAOA ansatz circuit is the SAME circuit object across every
+    iteration of the optimizer (only its bound parameter values
+    change), so transpiled circuits are cached by circuit identity
+    -- the expensive transpile step effectively runs ONCE per solve,
+    not once per iteration.
+    """
+
+    def __init__(self, backend):
+        self._backend = backend
+        self._inner = None  # built lazily, see _get_inner()
+        self._pm = generate_preset_pass_manager(
+            backend=backend, optimization_level=1
+        )
+        self._cache = {}  # id(circuit) -> (circuit, transpiled_circuit)
+
+    def _get_inner(self):
+        if self._inner is None:
+            from qiskit.primitives import BackendSamplerV2
+            self._inner = BackendSamplerV2(backend=self._backend)
+        return self._inner
+
+    def _transpile_cached(self, circuit):
+        key = id(circuit)
+        cached = self._cache.get(key)
+        # Guard against a stale cache hit if a garbage-collected
+        # circuit's id gets reused by an unrelated new circuit --
+        # confirm object identity, not just id() equality, before
+        # reusing a cached transpile.
+        if cached is not None and cached[0] is circuit:
+            return cached[1]
+        transpiled = self._pm.run(circuit)
+        self._cache[key] = (circuit, transpiled)
+        return transpiled
+
+    def run(self, pubs, *, shots=None):
+        coerced_pubs = [SamplerPub.coerce(pub, shots) for pub in pubs]
+        transpiled_pubs = [
+            SamplerPub(
+                self._transpile_cached(pub.circuit),
+                pub.parameter_values,
+                pub.shots,
+            )
+            for pub in coerced_pubs
+        ]
+        return self._get_inner().run(transpiled_pubs)
+
 
 def get_sampler(backend="aer"):
     """
     Return the sampler for the selected backend.
+
+    NOTE: this used to unconditionally return
+    `qiskit.primitives.StatevectorSampler()` -- the pure-Python
+    *reference* sampler. It never actually used the `AerSimulator`
+    imported at the top of this file, which is why QAOA solves were
+    blowing past the solve timeout guard at ~17 variables: that
+    reference sampler re-simulates every circuit in Python with no
+    C++ acceleration.
+
+    It now returns a `TranspilingSamplerV2` (see above), which is
+    Aer-backed for speed and explicitly transpiles circuits first so
+    it doesn't hit `AerError: unknown instruction: QAOA`. If Aer or
+    the transpiler imports aren't available in this environment, it
+    falls back to the slow-but-always-correct reference sampler
+    instead of crashing.
     """
 
-    if backend.lower() == "aer":
-        return StatevectorSampler()
+    if backend.lower() != "aer":
+        raise ValueError(f"Unknown backend: {backend}")
 
-    raise ValueError(f"Unknown backend: {backend}")
+    try:
+        return TranspilingSamplerV2(AerSimulator())
+    except ImportError as exc:
+        print(
+            f"Warning: couldn't build the Aer-backed sampler "
+            f"({exc}) -- falling back to the slow pure-Python "
+            f"StatevectorSampler. QAOA solves on mid-teens+ "
+            f"variable counts may be slow or hit the timeout guard. "
+            f"Consider `pip install -U qiskit qiskit-aer`."
+        )
+        return StatevectorSampler()
 
 
 # ==========================================================

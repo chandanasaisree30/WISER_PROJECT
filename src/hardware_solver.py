@@ -54,7 +54,10 @@ Usage notes
   parameters.
 """
 
+import json
+import os
 import time
+from datetime import datetime, timezone
 
 import numpy as np
 
@@ -67,6 +70,10 @@ from qiskit.providers.fake_provider import GenericBackendV2
 from qiskit_aer import AerSimulator
 from qiskit_ibm_runtime.fake_provider import FakeSherbrooke
 from qiskit_ibm_runtime import SamplerV2, EstimatorV2
+from qiskit_ibm_runtime.api.exceptions import RequestsApiError
+
+from requests.exceptions import ConnectionError as RequestsConnectionError
+from urllib3.exceptions import MaxRetryError
 
 from qiskit_algorithms.optimizers import COBYLA, SPSA
 
@@ -440,8 +447,165 @@ def run_qaoa_hardware(problem, backend, reps, max_iterations,
 
 
 # ==========================================================
-# Phase B — Real Hardware Validation (spends real minutes)
+# Job-ID Persistence + Retry-Safe Result Fetching
 # ==========================================================
+#
+# A real-hardware job can sit in IBM's queue for a long time (the
+# "Pending" state can easily run 30 minutes to a few hours on the
+# free Open Plan) before it ever starts running. Any transient local
+# network hiccup -- Wi-Fi drop, VPN blip, laptop sleep/wake, DNS
+# resolver failure -- during that long wait crashes job.result()
+# with a raw ConnectionError/RequestsApiError, even though the job
+# itself is completely unaffected and keeps running/finishing on
+# IBM's servers. Without the job ID surviving that crash, recovering
+# the result means re-running the ENTIRE optimization loop that
+# preceded it (which is exactly what happened here: 20+ minutes of
+# real circuit evaluations, thrown away by a DNS blip after the job
+# had already queued for 2+ hours and completed).
+#
+# Fixes below:
+#   1. Every real-hardware job's ID is persisted to a local log file
+#      the moment it's submitted -- before we ever call .result() --
+#      so it's recoverable even if the process crashes immediately
+#      after submission.
+#   2. job.result() is wrapped with retries against exactly the
+#      network-layer exceptions seen in this traceback, so a brief
+#      connectivity blip doesn't kill the whole process.
+#   3. fetch_job_result() lets you reattach to a previously submitted
+#      job by ID and fetch its result directly, without repeating any
+#      of the optimization work that came before it.
+
+JOB_LOG_PATH = os.path.join(
+    os.path.dirname(os.path.abspath(__file__)), "hardware_job_log.jsonl"
+)
+
+
+def _log_job_submission(job_id, backend_name, shots, purpose="validation"):
+    """
+    Append a line recording a just-submitted real-hardware job to a
+    local log file, so its ID survives even if the process crashes
+    immediately afterward (e.g. the network failure this fixes).
+    """
+
+    entry = {
+        "job_id": job_id,
+        "backend": backend_name,
+        "shots": shots,
+        "purpose": purpose,
+        "submitted_at": datetime.now(timezone.utc).isoformat(),
+    }
+
+    try:
+        with open(JOB_LOG_PATH, "a") as f:
+            f.write(json.dumps(entry) + "\n")
+    except OSError as exc:
+        # Logging failure should never take down the actual run --
+        # the job ID has already been printed to stdout as a fallback.
+        print(f"(Warning: couldn't write to job log: {exc})")
+
+    print(f"Job ID: {job_id}")
+    print(f"(Logged to {JOB_LOG_PATH} -- recoverable via "
+          f"fetch_job_result('{job_id}') if the connection drops.)")
+
+
+# Network-layer exceptions worth retrying: DNS failures, dropped
+# connections, and IBM Runtime's own wrapper around them. Deliberately
+# NOT catching things like auth errors (403) or "job not found" (404)
+# here -- those won't fix themselves by waiting and retrying.
+_TRANSIENT_NETWORK_ERRORS = (
+    RequestsApiError,
+    RequestsConnectionError,
+    MaxRetryError,
+    OSError,  # covers socket.gaierror (DNS failures like this one)
+)
+
+
+def _wait_for_result(job, max_retries=8, initial_delay=10, max_delay=180):
+    """
+    Call job.result(), retrying with exponential backoff if a
+    transient network error interrupts the wait. The job itself
+    keeps running/queuing on IBM's servers regardless of whether our
+    local connection can reach it at any given moment -- so as long
+    as the error is network-layer (not e.g. an actual job failure),
+    retrying just means re-polling, not resubmitting anything.
+    """
+
+    delay = initial_delay
+
+    for attempt in range(1, max_retries + 1):
+        try:
+            return job.result()
+        except _TRANSIENT_NETWORK_ERRORS as exc:
+            if attempt == max_retries:
+                print(
+                    f"Still can't reach IBM after {max_retries} attempts "
+                    f"({exc}). Giving up for now -- the job itself is "
+                    f"unaffected on IBM's side. Recover it later with:\n"
+                    f"    from hardware_solver import fetch_job_result\n"
+                    f"    fetch_job_result('{job.job_id()}')"
+                )
+                raise
+
+            print(
+                f"Network error while waiting on job {job.job_id()} "
+                f"({exc}). Retrying in {delay}s... "
+                f"(attempt {attempt}/{max_retries})"
+            )
+            time.sleep(delay)
+            delay = min(delay * 2, max_delay)
+
+
+def fetch_job_result(job_id, service=None):
+    """
+    Reattach to a previously submitted real-hardware job by ID and
+    fetch its result -- without re-running any of the optimization
+    work that preceded submission. Use this to recover a job whose
+    result-fetch step crashed (e.g. a local network drop) but whose
+    Job ID survived (printed to stdout and/or logged to
+    hardware_job_log.jsonl by _log_job_submission()).
+
+    Parameters
+    ----------
+    job_id : str
+        E.g. "d9t9j00pdb6s73e6u1t0" -- shown when the job was
+        originally submitted, and in the IBM Quantum Platform
+        dashboard under "All workloads".
+
+    service : QiskitRuntimeService or None
+        Reuses an existing service if you have one; otherwise builds
+        one from your locally saved account.
+
+    Returns
+    -------
+    dict with keys: bitstring, counts
+    """
+
+    if service is None:
+        from qiskit_ibm_runtime import QiskitRuntimeService
+        service = QiskitRuntimeService()
+
+    print(f"Reattaching to job {job_id}...")
+
+    job = service.job(job_id)
+
+    print(f"Status: {job.status()}")
+
+    result = _wait_for_result(job)
+
+    counts = result[0].data.meas.get_counts()
+
+    best_bitstring_str = max(counts, key=counts.get)
+
+    bitstring = [int(b) for b in reversed(best_bitstring_str)]
+
+    return {
+
+        "bitstring": bitstring,
+
+        "counts": counts,
+
+    }
+
 
 def run_final_hardware_validation(problem, optimized_params, backend, shots=4096):
     """
@@ -494,9 +658,15 @@ def run_final_hardware_validation(problem, optimized_params, backend, shots=4096
 
     job = sampler.run([(isa_ansatz, optimized_params)])
 
-    print(f"Job ID: {job.job_id()}")
+    # Persist the Job ID BEFORE ever calling .result() -- if the
+    # wait for a long-queued job gets interrupted by a network drop,
+    # this is what lets you recover the result afterward via
+    # fetch_job_result(job_id) instead of resubmitting.
+    _log_job_submission(job.job_id(), backend.name, shots, purpose="validation")
 
-    counts = job.result()[0].data.meas.get_counts()
+    result = _wait_for_result(job)
+
+    counts = result[0].data.meas.get_counts()
 
     best_bitstring_str = max(counts, key=counts.get)
 

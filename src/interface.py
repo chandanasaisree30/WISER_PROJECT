@@ -620,6 +620,18 @@ def main():
              "local simulator (requires a saved IBM account -- see "
              "real_hardware_run.py -- and spends real QPU minutes)."
     )
+    parser.add_argument(
+        "--fetch-job", type=str, default=None, metavar="JOB_ID",
+        help="Skip straight to fetching the result of a previously "
+             "submitted real-hardware job (e.g. one whose result-fetch "
+             "step crashed from a local network drop -- the Job ID is "
+             "printed at submission time and logged to "
+             "hardware_job_log.jsonl). Does NOT re-run the QAOA "
+             "optimization loop; only rebuilds the problem definition "
+             "needed to decode the recovered bitstring, then reports "
+             "the result. Requires the SAME sequence that produced "
+             "the original job."
+    )
     parser.add_argument("--max-variables", type=int, default=20)
     parser.add_argument("--shots", type=int, default=4096)
     parser.add_argument("--seed", type=int, default=42)
@@ -649,6 +661,33 @@ def main():
     if not sequence or any(base not in "AUGC" for base in sequence):
         print("Error: sequence must contain only A, U, G, C.")
         sys.exit(1)
+
+    if args.fetch_job:
+
+        from hardware_solver import fetch_job_result
+
+        _stage(f"Recovering IBM Hardware Result (job {args.fetch_job})")
+
+        # Only need the classical problem definition (pairs/matrix)
+        # to decode the recovered bitstring -- NOT a QAOA solve, so
+        # this is fast and free regardless of --real.
+        config = QAOAConfig(max_variables=args.max_variables)
+        problem = prepare_quantum_problem(sequence, config)
+
+        hw_run = fetch_job_result(args.fetch_job)
+
+        decoded = decode_solution(
+            hw_run["bitstring"], problem["pairs"], problem["matrix"]
+        )
+
+        print()
+        print(f"Bitstring  : {hw_run['bitstring']}")
+        print(f"Dot-Bracket: {decoded['dot_bracket']}")
+        print()
+        for key, value in decoded["statistics"].items():
+            print(f"{key:<20}: {value}")
+
+        return
 
     real_backend = None
 
